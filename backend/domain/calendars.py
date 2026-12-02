@@ -1,4 +1,6 @@
 """Track planned stop days separately from observed inbound counts."""
+import hashlib
+
 from core.errors import DomainError
 
 
@@ -50,19 +52,92 @@ def day(conn, stop_id, work_on):
     return result
 
 
+def _advance(conn, calendar, stop_id, work_on, sleeves):
+    """Stamp one accepted ledger change; later forecasts on this stop see it."""
+    sequence = calendar["ledger_seq"] + 1
+    conn.execute("UPDATE tour_stops SET ledger_seq=%s WHERE id=%s", (sequence, stop_id))
+    return conn.execute(
+        "UPDATE wash_days SET received_sleeves=%s, revision=%s "
+        "WHERE stop_id=%s AND work_on=%s RETURNING *",
+        (sleeves, sequence, stop_id, work_on),
+    ).fetchone()
+
+
 def count_arrivals(conn, stop_id, work_on, form):
-    stop(conn, stop_id, lock=True)
+    from domain.forecasts import recalculate_stale
+
+    calendar = stop(conn, stop_id, lock=True)
     registered = day(conn, stop_id, work_on)
     if not registered["is_open"]:
         raise DomainError(409, "A scheduled closure cannot receive laundry counts")
     if registered["received_sleeves"] is not None:
         if registered["received_sleeves"] == form.received_sleeves:
             return registered
-        raise DomainError(409, "An observed count has already been recorded")
-    return conn.execute(
-        "UPDATE wash_days SET received_sleeves=%s WHERE stop_id=%s AND work_on=%s RETURNING *",
-        (form.received_sleeves, stop_id, work_on),
+        raise DomainError(409, "An observed count has already been recorded; file a correction")
+    updated = _advance(conn, calendar, stop_id, work_on, form.received_sleeves)
+    recalculate_stale(conn, stop_id, work_on)
+    return updated
+
+
+def _correction_code(form, work_on):
+    """A slip number identifies one retryable correction; without one, derive it."""
+    if form.correction_code:
+        return form.correction_code
+    digest = hashlib.sha256(f"{work_on.isoformat()}:{form.received_sleeves}".encode())
+    return "AUTO-" + digest.hexdigest()[:24]
+
+
+def correction(conn, stop_id, work_on, form, user_id=None):
+    """Restate an observed intake from a correction slip; replaying it is a no-op."""
+    from domain.forecasts import recalculate_stale
+
+    calendar = stop(conn, stop_id, lock=True)
+    registered = day(conn, stop_id, work_on)
+    if not registered["is_open"]:
+        raise DomainError(409, "A scheduled closure has no observed count to correct")
+    if registered["received_sleeves"] is None:
+        raise DomainError(409, "This laundry day has no observed count to correct")
+    code = _correction_code(form, work_on)
+    applied = conn.execute(
+        """SELECT * FROM wash_corrections
+           WHERE stop_id=%s AND correction_code=%s AND work_on=%s""",
+        (stop_id, code, work_on),
     ).fetchone()
+    if applied is not None:
+        if applied["corrected_sleeves"] != form.received_sleeves:
+            raise DomainError(409, "This correction slip was already used for another count")
+        return {
+            "day": registered,
+            "correction": applied,
+            "reapplied": True,
+            "recalculated_estimate_ids": [],
+        }
+    if registered["received_sleeves"] == form.received_sleeves:
+        raise DomainError(409, "The corrected count matches the recorded count")
+
+    updated = _advance(conn, calendar, stop_id, work_on, form.received_sleeves)
+    entry = conn.execute(
+        """INSERT INTO wash_corrections(
+               stop_id,work_on,correction_code,previous_sleeves,corrected_sleeves,
+               ledger_revision,created_by)
+           VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING *""",
+        (stop_id, work_on, code, registered["received_sleeves"], form.received_sleeves,
+         updated["revision"], user_id),
+    ).fetchone()
+    recalculated = recalculate_stale(conn, stop_id, work_on)
+    return {
+        "day": updated,
+        "correction": entry,
+        "reapplied": False,
+        "recalculated_estimate_ids": recalculated,
+    }
+
+
+def corrections(conn, stop_id):
+    stop(conn, stop_id)
+    return conn.execute(
+        "SELECT * FROM wash_corrections WHERE stop_id=%s ORDER BY id", (stop_id,)
+    ).fetchall()
 
 
 def list_days(conn, stop_id):

@@ -34,10 +34,11 @@ def perform_one() -> bool:
 
         try:
             with conn.transaction():
-                result = Jsonb(run(conn, job["kind"], job["payload"]))
+                result = run(conn, job["kind"], job["payload"])
+                status = "superseded" if result.get("superseded") else "succeeded"
                 conn.execute(
-                    "UPDATE jobs SET status='succeeded', result=%s, completed_at=now() WHERE id=%s",
-                    (result, job["id"]),
+                    "UPDATE jobs SET status=%s, result=%s, completed_at=now() WHERE id=%s",
+                    (status, Jsonb(result), job["id"]),
                 )
         except DomainError as exc:
             conn.execute(

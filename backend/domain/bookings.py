@@ -1,6 +1,7 @@
 """Reserve stop-specific station slots and seal complete allocations."""
 from core.errors import DomainError
 from domain.calendars import day, stop
+from domain.demand_series import sample_epoch
 from domain.forecasts import estimate
 from domain.stations import station
 
@@ -9,7 +10,7 @@ def plan(conn, plan_id, *, lock=False):
     clause = " FOR UPDATE OF p" if lock else ""
     result = conn.execute(
         """
-        SELECT p.*, (e.result->>'recommended_sleeves')::int AS recommended_sleeves
+        SELECT p.*, e.sample_revision, (e.result->>'recommended_sleeves')::int AS recommended_sleeves
         FROM quota_plans p JOIN wash_estimates e ON p.estimate_id=e.id WHERE p.id=%s
         """ + clause,
         (plan_id,),
@@ -42,8 +43,10 @@ def pending_day(conn, stop_id, target_on):
 
 def open_plan(conn, estimate_id, user_id):
     forecast = estimate(conn, estimate_id)
-    if forecast["job_status"] != "succeeded":
-        raise DomainError(409, "Wait for the workload estimate to complete")
+    if not forecast["available"]:
+        raise DomainError(
+            409, "Only a forecast built from the latest ledger and still awaiting its intake can be planned"
+        )
     stop(conn, forecast["stop_id"], lock=True)
     pending_day(conn, forecast["stop_id"], forecast["target_on"])
     created = conn.execute(
@@ -90,6 +93,10 @@ def confirm(conn, plan_id, user_id):
         raise DomainError(409, "Laundry quota plan is already confirmed")
     stop(conn, selected["stop_id"], lock=True)
     pending_day(conn, selected["stop_id"], selected["target_on"])
+    if selected["sample_revision"] != sample_epoch(conn, selected["stop_id"], selected["target_on"]):
+        raise DomainError(
+            409, "A correction changed this day's sample; open a plan from its latest forecast"
+        )
     if preview(conn, plan_id)["unassigned_sleeves"]:
         raise DomainError(409, "Assign the remaining sleeves before confirming the plan")
     conn.execute(

@@ -40,6 +40,11 @@ class ArrivalCount(Input):
     received_sleeves: int = Field(ge=0, le=1000)
 
 
+class Correction(Input):
+    received_sleeves: int = Field(ge=0, le=1000)
+    correction_code: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=40)] | None = None
+
+
 class EstimateRequest(Input):
     target_on: date
 

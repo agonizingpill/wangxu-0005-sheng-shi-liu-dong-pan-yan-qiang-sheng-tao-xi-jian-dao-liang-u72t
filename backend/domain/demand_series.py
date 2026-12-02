@@ -6,6 +6,21 @@ from core.errors import DomainError
 MIN_OPEN_DAYS = 12
 
 
+def sample_epoch(conn, stop_id, target_on):
+    """Ledger version of the training sample for ``target_on``.
+
+    Only days strictly before the target day train the forecast, so a correction
+    that later states the target day's own actual count cannot make its forecast
+    stale; that forecast stays usable for reconciliation.
+    """
+    row = conn.execute(
+        "SELECT coalesce(max(revision), 0) AS epoch FROM wash_days "
+        "WHERE stop_id=%s AND work_on<%s",
+        (stop_id, target_on),
+    ).fetchone()
+    return row["epoch"]
+
+
 def snapshot(conn, stop, target_on):
     if not stop["starts_on"] <= target_on <= stop["ends_on"]:
         raise DomainError(409, "Forecast target falls outside the tour stop")

@@ -5,5 +5,5 @@ from domain.forecasts import KIND, finish_forecast
 
 def run(conn, kind, payload):
     if kind == KIND:
-        return finish_forecast(conn, payload["stop_id"], payload["target_on"])
+        return finish_forecast(conn, payload["stop_id"], payload["target_on"], payload["sample_revision"])
     raise DomainError(422, "Unsupported laundry workload job")
